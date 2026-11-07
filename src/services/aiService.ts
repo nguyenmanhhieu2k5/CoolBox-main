@@ -1,0 +1,208 @@
+import { onValue, ref } from 'firebase/database';
+import { useEffect, useSyncExternalStore } from 'react';
+import { database } from '../config/firebase';
+import { ObjectCommand, writeCommand } from './commands';
+import {
+  CommandAck, Diagnostics, ObjectProfile, ThermalLearning, VirtualSensor, VtsHistory,
+  parseAck, parseDiagnostics, parseHistory, parseLearning, parseProfile, parseVirtualSensor,
+} from './vtsTypes';
+
+/**
+ * CoolBox AI Intelligence — reads what the Python AI backend publishes under /devices/{id}/ai/*.
+ * Every number shown comes from those nodes; nothing is generated in the app. Missing node = "chưa có dữ liệu".
+ * Listeners are attached only while an AI screen is mounted (ref-counted) to keep Firebase traffic low.
+ */
+
+export type ControlMode = 'manual' | 'auto' | 'ai';
+
+export interface HorizonMetric { n: number; mae: number | null; rmse: number | null; bias?: number | null; q_abs?: number | null }
+
+export interface AiForecast {
+  madeAt: number;
+  status: 'ok' | 'low' | 'unavailable';
+  reasons?: string[];
+  modelVersion: number | null;
+  horizons?: {
+    minutes: number; targetAt: number; temp: number; tempLo: number | null; tempHi: number | null;
+    display: number | null; displayLo: number | null; displayHi: number | null;
+  }[];
+  eta?: { minutes: number | null; basis: 'display' | 'real'; note?: string } | null;
+  policy?: 'hold' | 'baseline' | 'ai';
+  current?: { temp: number; display: number | null; setpoint: number; duty: number; mode: ControlMode };
+}
+
+export interface AiCriterion { name: string; ok: boolean; actual: unknown; required: unknown; note?: string }
+
+export interface AiModel {
+  updatedAt: number;
+  phase: 'collecting' | 'training' | 'validating' | 'deployed' | 'rejected';
+  version: number | null;
+  origin?: string;
+  deployedAt?: number;
+  trainedThrough?: number;
+  trainMinutes?: number;
+  updates?: number;
+  lambda?: number;
+  physical?: { tau_min: number | null; ambient_eq_c: number | null; cooling_depth_100_c: number | null };
+  validation?: Record<string, HorizonMetric>;
+  validationMeanMae?: number | null;
+  baselines?: Record<string, number | null>;
+  live24h?: Record<string, HorizonMetric>;
+  previous?: { version: number; validationMeanMae: number | null } | null;
+  evaluations?: Record<string, number>;
+  lastEvaluation?: { at: number; decision: string; reason: string; holdoutMinutes: number | null } | null;
+  dailyLiveMae?: { day: number; n: number; mae: number; model: number }[];
+}
+
+export interface AiDataStatus {
+  samplesTotal: number; samplesUsable: number; usableHours: number; sessions: number;
+  lastSampleAt: number | null; readyForTraining: boolean; criteria?: AiCriterion[];
+}
+
+export interface AiHistoryPoint {
+  t: number; a: number; ad: number | null; sp: number; u: number;
+  p5?: number; p10?: number; p15?: number; pd5?: number | null; pd10?: number | null; pd15?: number | null;
+}
+
+export interface AiAlert {
+  id: number; kind: string; severity: 'info' | 'warning' | 'critical'; status: 'active' | 'resolved';
+  firstAt: number; lastAt: number; resolvedAt: number | null; message: string;
+  evidence?: Record<string, unknown>; causes?: string[]; certainty?: string; note?: string | null; action?: string | null;
+}
+
+export interface AiControl {
+  updatedAt: number;
+  eligibility: { eligible: boolean; criteria: AiCriterion[]; checkedAt: number };
+  recommendation?: {
+    duty: number; baselineDuty: number; actualDuty: number; predictedCost: { ai: number; baseline: number };
+    mode: 'shadow' | 'active'; reason: string; originAt: number; modelVersion: number;
+  } | null;
+  note?: string | null;
+  shadow24h?: { decisions: number; activeMinutes?: number; meanAbsDiffVsActual?: number; predictedCostAi?: number;
+    predictedCostBaseline?: number; note?: string };
+  limits?: { aiMaxDuty: number; ttlSeconds: number };
+}
+
+export interface AiState {
+  connected: boolean;
+  model: AiModel | null;
+  data: AiDataStatus | null;
+  forecast: AiForecast | null;
+  history: AiHistoryPoint[];
+  alerts: { active: AiAlert[]; recent: AiAlert[] };
+  control: AiControl | null;
+  device: { controlMode: ControlMode | null; aiApplied: boolean; display: number | null; target: number | null; lastUpdate: number | null };
+  /** Edge AI trên ESP32 (cảm biến nhiệt ảo) — xem vtsTypes.ts */
+  vts: { sensor: VirtualSensor | null; learning: ThermalLearning | null; diag: Diagnostics | null; history: VtsHistory | null;
+    profile: ObjectProfile | null; ack: CommandAck | null };
+  error: string | null;
+}
+
+const initial: AiState = {
+  connected: false, model: null, data: null, forecast: null, history: [], alerts: { active: [], recent: [] },
+  control: null, device: { controlMode: null, aiApplied: false, display: null, target: null, lastUpdate: null },
+  vts: { sensor: null, learning: null, diag: null, history: null, profile: null, ack: null }, error: null,
+};
+
+const asArray = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : v && typeof v === 'object' ? (Object.values(v) as T[]) : []);
+
+class AiStore {
+  private state: AiState = initial;
+  private listeners = new Set<() => void>();
+  private unsubs: (() => void)[] = [];
+  private users = 0;
+
+  constructor(private deviceId: string) {}
+
+  getState = () => this.state;
+
+  subscribe = (l: () => void) => {
+    this.listeners.add(l);
+    return () => this.listeners.delete(l);
+  };
+
+  private commit(patch: Partial<AiState>) {
+    this.state = { ...this.state, ...patch };
+    this.listeners.forEach((l) => l());
+  }
+
+  private watch(path: string, apply: (v: unknown) => Partial<AiState>) {
+    const unsub = onValue(
+      ref(database, `devices/${this.deviceId}/${path}`),
+      (snap) => this.commit({ ...apply(snap.val()), connected: true, error: null }),
+      (err) => this.commit({ error: err.message }),
+    );
+    this.unsubs.push(unsub);
+  }
+
+  /** ref-counted: first user attaches listeners, last user detaches them */
+  acquire() {
+    if (this.users++ > 0) return;
+    this.watch('ai/model', (v) => ({ model: (v as AiModel) ?? null }));
+    this.watch('ai/data_status', (v) => ({ data: (v as AiDataStatus) ?? null }));
+    this.watch('ai/prediction', (v) => ({ forecast: (v as AiForecast) ?? null }));
+    this.watch('ai/history', (v) => ({ history: asArray<AiHistoryPoint>((v as { points?: unknown })?.points) }));
+    this.watch('ai/alerts', (v) => {
+      const a = v as { active?: unknown; recent?: unknown } | null;
+      return { alerts: { active: asArray<AiAlert>(a?.active), recent: asArray<AiAlert>(a?.recent) } };
+    });
+    this.watch('ai/control', (v) => ({ control: (v as AiControl) ?? null }));
+    // Edge AI (ESP32): từng node cập nhật riêng phần của mình trong state.vts
+    const vts = (patch: Partial<AiState['vts']>) => ({ vts: { ...this.state.vts, ...patch } });
+    this.watch('ai/virtual_sensor', (v) => vts({ sensor: parseVirtualSensor(v) }));
+    this.watch('ai/thermal_learning', (v) => vts({ learning: parseLearning(v) }));
+    this.watch('ai/diagnostics', (v) => vts({ diag: parseDiagnostics(v) }));
+    this.watch('ai/vts_history', (v) => vts({ history: parseHistory(v) }));
+    this.watch('ai/object_profile', (v) => vts({ profile: parseProfile(v) }));
+    this.watch('commands_ack', (v) => vts({ ack: parseAck(v) }));
+    this.watch('state', (v) => {
+      const s = (v ?? {}) as Record<string, unknown>;
+      return {
+        device: {
+          controlMode: (s.controlMode as ControlMode) ?? (typeof s.autoMode === 'boolean' ? (s.autoMode ? 'auto' : 'manual') : null),
+          aiApplied: s.aiApplied === true,
+          display: typeof s.temperature === 'number' ? s.temperature : null,
+          target: typeof s.targetTemperature === 'number' ? s.targetTemperature : null,
+          lastUpdate: typeof s.ts === 'number' && s.ts > 0 ? s.ts : null,
+        },
+      };
+    });
+  }
+
+  release() {
+    if (--this.users > 0) return;
+    this.users = 0;
+    this.unsubs.forEach((u) => u());
+    this.unsubs = [];
+  }
+
+  /**
+   * Manual / Normal Automatic / AI Adaptive. AI Adaptive is only sent when the backend reports the safety and
+   * model-quality conditions as met; the firmware still falls back to its own controller if recommendations stop.
+   */
+  async setControlMode(mode: ControlMode): Promise<void> {
+    if (mode === 'ai' && !this.state.control?.eligibility?.eligible) {
+      throw new Error('AI Adaptive chưa đủ điều kiện an toàn / chất lượng mô hình');
+    }
+    const fields = mode === 'manual' ? { auto: { enabled: false }, ai: { enabled: false } }
+      : mode === 'auto' ? { auto: { enabled: true }, ai: { enabled: false } }
+        : { auto: { enabled: true }, ai: { enabled: true } };
+    await writeCommand(this.deviceId, fields);
+  }
+
+  /** Khai báo / kết thúc vật phẩm cho cảm biến nhiệt ảo. Trả về id lệnh để đối chiếu commands_ack. */
+  sendObject(cmd: ObjectCommand): Promise<string> {
+    return writeCommand(this.deviceId, { object: cmd });
+  }
+}
+
+export const aiStore = new AiStore('coolbox-001');
+
+/** Subscribe a screen to the AI nodes while it is mounted. */
+export function useAi<T>(selector: (s: AiState) => T): T {
+  useEffect(() => {
+    aiStore.acquire();
+    return () => aiStore.release();
+  }, []);
+  return useSyncExternalStore(aiStore.subscribe, () => selector(aiStore.getState()), () => selector(aiStore.getState()));
+}
