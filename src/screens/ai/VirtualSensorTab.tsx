@@ -8,7 +8,7 @@ import {
 import { colors, radius, shadow, type } from '../../theme';
 import { PressableScale } from '../../components/ui/PressableScale';
 import { Group, IconBadge, Row, SectionLabel, StatText } from '../../components/ui/kit';
-import { AiState, aiStore } from '../../services/aiService';
+import { AiState, activeAiStore } from '../../services/aiService';
 import { Num, VtsHStat } from '../../services/vtsTypes';
 
 /**
@@ -122,7 +122,7 @@ function ObjectSection({ ai }: { ai: AiState }) {
   const stop = async () => {
     setBusy(true);
     try {
-      await aiStore.sendObject({ op: 'stop' });
+      await activeAiStore().sendObject({ op: 'stop' });
     } finally {
       setBusy(false);
     }
@@ -342,7 +342,7 @@ function ObjectForm({ ai, onDone }: { ai: AiState; onDone: () => void }) {
     if (!isFinite(tg) || tg < -5 || tg > 40) return setErr('Nhiệt độ mục tiêu phải trong khoảng -5…40 °C');
     setBusy(true);
     try {
-      const id = await aiStore.sendObject({
+      const id = await activeAiStore().sendObject({
         op: 'start', id: `obj${Date.now().toString(36)}`, name: name.trim().slice(0, 20) || 'Chai nước', kind: 'water',
         volumeMl: volume, t0Lo: Math.round((t0v - unc) * 10) / 10, t0Hi: Math.round((t0v + unc) * 10) / 10, targetC: tg,
         placedAt: agoMin > 0 ? Date.now() - agoMin * 60000 : 0,

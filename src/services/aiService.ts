@@ -1,4 +1,4 @@
-import { onValue, ref } from 'firebase/database';
+import { onValue, ref, update } from 'firebase/database';
 import { useEffect, useSyncExternalStore } from 'react';
 import { database } from '../config/firebase';
 import { ObjectCommand, writeCommand } from './commands';
@@ -83,6 +83,38 @@ export interface AiControl {
   limits?: { aiMaxDuty: number; ttlSeconds: number };
 }
 
+/** Thói quen đặt nhiệt độ — backend ghi ai/habits (coolbox_ai/habits.py). */
+export type HabitDays = 'daily' | 'weekday' | 'weekend';
+
+export interface AiHabit {
+  key: string; time: string; minute: number; setpoint: number; days: HabitDays;
+  /** số ngày có thói quen / số ngày tủ bật quanh giờ đó */
+  support: number; observed: number; ratio: number; lastSeenAt: number;
+}
+
+export interface AiHabitAction {
+  habitKey: string; occurrenceAt: number; at: number; setpoint: number; previous: number | null;
+  status: 'sent' | 'applied' | 'rejected' | 'expired' | 'busy' | 'skipped_same' | string;
+  leadMin: number | null; leadSource: 'model' | 'default' | 'none' | null; note: string | null; ackedAt: number | null;
+}
+
+export interface AiHabits {
+  updatedAt: number;
+  /** công tắc backend đọc được ở chu kỳ gần nhất */
+  enabled: boolean;
+  status: 'collecting' | 'learned';
+  daysObserved: number; minDays: number; minRatio: number; userChanges: number;
+  habits: AiHabit[];
+  next: {
+    habitKey: string; time: string; days: HabitDays; at: number; setpoint: number;
+    /** lúc bắt đầu đổi (= giờ quen − thời gian làm lạnh trước) */
+    applyAt: number; leadMin: number; leadSource: 'model' | 'default' | 'none'; leadNote: string | null;
+    state: 'waiting' | 'disabled' | 'blocked' | 'sending' | 'sent' | 'done'; blockedReason: string | null;
+  } | null;
+  lastAction: AiHabitAction | null;
+  limits?: { maxLeadMin: number; defaultLeadMin: number; graceMin: number };
+}
+
 export interface AiState {
   connected: boolean;
   model: AiModel | null;
@@ -92,16 +124,26 @@ export interface AiState {
   alerts: { active: AiAlert[]; recent: AiAlert[] };
   control: AiControl | null;
   device: { controlMode: ControlMode | null; aiApplied: boolean; display: number | null; target: number | null; lastUpdate: number | null };
+  habits: AiHabits | null;
+  /** công tắc "theo thói quen" người dùng đặt (devices/{id}/ai_settings/habitEnabled) */
+  habitEnabled: boolean | null;
   /** Edge AI trên ESP32 (cảm biến nhiệt ảo) — xem vtsTypes.ts */
   vts: { sensor: VirtualSensor | null; learning: ThermalLearning | null; diag: Diagnostics | null; history: VtsHistory | null;
     profile: ObjectProfile | null; ack: CommandAck | null };
   error: string | null;
+  /** chỉ có ở thiết bị demo: devices/coolbox-demo/demo (backend `python -m coolbox_ai demo`) */
+  demo: { simulated: boolean; label: string; note: string; updatedAt: number | null } | null;
 }
+
+/** Thiết bị DEMO MÔ PHỎNG: dữ liệu do backend sinh từ tủ giả lập, KHÔNG phải số đo thật. App không gửi lệnh nào tới nó. */
+export const DEMO_DEVICE_ID = 'coolbox-demo';
+const DEMO_BLOCKED = 'Đang xem DEMO MÔ PHỎNG: app không gửi lệnh nào. Chuyển về "Tủ thật" để điều khiển tủ.';
 
 const initial: AiState = {
   connected: false, model: null, data: null, forecast: null, history: [], alerts: { active: [], recent: [] },
   control: null, device: { controlMode: null, aiApplied: false, display: null, target: null, lastUpdate: null },
-  vts: { sensor: null, learning: null, diag: null, history: null, profile: null, ack: null }, error: null,
+  habits: null, habitEnabled: null,
+  vts: { sensor: null, learning: null, diag: null, history: null, profile: null, ack: null }, error: null, demo: null,
 };
 
 const asArray = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : v && typeof v === 'object' ? (Object.values(v) as T[]) : []);
@@ -112,7 +154,7 @@ class AiStore {
   private unsubs: (() => void)[] = [];
   private users = 0;
 
-  constructor(private deviceId: string) {}
+  constructor(private deviceId: string, readonly isDemo = false) {}
 
   getState = () => this.state;
 
@@ -147,6 +189,18 @@ class AiStore {
       return { alerts: { active: asArray<AiAlert>(a?.active), recent: asArray<AiAlert>(a?.recent) } };
     });
     this.watch('ai/control', (v) => ({ control: (v as AiControl) ?? null }));
+    this.watch('ai/habits', (v) => {
+      const h = v as AiHabits | null;
+      return { habits: h ? { ...h, habits: asArray<AiHabit>(h.habits) } : null };
+    });
+    this.watch('ai_settings', (v) => ({ habitEnabled: (v as { habitEnabled?: unknown } | null)?.habitEnabled === true }));
+    if (this.isDemo) {
+      this.watch('demo', (v) => {
+        const d = v as { simulated?: unknown; label?: unknown; note?: unknown; updatedAt?: unknown } | null;
+        return { demo: d ? { simulated: d.simulated === true, label: String(d.label ?? 'MÔ PHỎNG'), note: String(d.note ?? ''),
+          updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : null } : null };
+      });
+    }
     // Edge AI (ESP32): từng node cập nhật riêng phần của mình trong state.vts
     const vts = (patch: Partial<AiState['vts']>) => ({ vts: { ...this.state.vts, ...patch } });
     this.watch('ai/virtual_sensor', (v) => vts({ sensor: parseVirtualSensor(v) }));
@@ -181,6 +235,7 @@ class AiStore {
    * model-quality conditions as met; the firmware still falls back to its own controller if recommendations stop.
    */
   async setControlMode(mode: ControlMode): Promise<void> {
+    if (this.isDemo) throw new Error(DEMO_BLOCKED);
     if (mode === 'ai' && !this.state.control?.eligibility?.eligible) {
       throw new Error('AI Adaptive chưa đủ điều kiện an toàn / chất lượng mô hình');
     }
@@ -190,19 +245,54 @@ class AiStore {
     await writeCommand(this.deviceId, fields);
   }
 
+  /**
+   * Bật / tắt "điều chỉnh theo thói quen". Backend đọc công tắc mỗi phút; chỉ khi BẬT nó mới gửi setpoint xuống tủ
+   * (qua /commands, giống app). Tắt = AI vẫn học và hiển thị lịch nhưng không đổi gì.
+   */
+  async setHabitEnabled(enabled: boolean): Promise<void> {
+    if (this.isDemo) throw new Error(DEMO_BLOCKED);
+    await update(ref(database, `devices/${this.deviceId}/ai_settings`), { habitEnabled: enabled, updatedAt: Date.now() });
+  }
+
   /** Khai báo / kết thúc vật phẩm cho cảm biến nhiệt ảo. Trả về id lệnh để đối chiếu commands_ack. */
   sendObject(cmd: ObjectCommand): Promise<string> {
+    if (this.isDemo) return Promise.reject(new Error(DEMO_BLOCKED));
     return writeCommand(this.deviceId, { object: cmd });
   }
 }
 
-export const aiStore = new AiStore('coolbox-001');
+const realAiStore = new AiStore('coolbox-001');
+const demoAiStore = new AiStore(DEMO_DEVICE_ID, true);
 
-/** Subscribe a screen to the AI nodes while it is mounted. */
+// Nguồn dữ liệu của màn AI: tủ thật (mặc định) hoặc demo mô phỏng. Không lưu: mỗi lần mở màn AI đều về tủ thật.
+let demoMode = false;
+const demoListeners = new Set<() => void>();
+const subscribeDemo = (l: () => void) => {
+  demoListeners.add(l);
+  return () => demoListeners.delete(l);
+};
+
+export function setAiDemoMode(on: boolean): void {
+  if (demoMode === on) return;
+  demoMode = on;
+  demoListeners.forEach((l) => l());
+}
+
+export function useAiDemoMode(): boolean {
+  return useSyncExternalStore(subscribeDemo, () => demoMode, () => demoMode);
+}
+
+/** Store đang hiển thị — mọi lệnh từ màn AI đi qua đây (store demo từ chối gửi lệnh). */
+export function activeAiStore(): AiStore {
+  return demoMode ? demoAiStore : realAiStore;
+}
+
+/** Subscribe a screen to the AI nodes (of the selected source) while it is mounted. */
 export function useAi<T>(selector: (s: AiState) => T): T {
+  const store = useAiDemoMode() ? demoAiStore : realAiStore;
   useEffect(() => {
-    aiStore.acquire();
-    return () => aiStore.release();
-  }, []);
-  return useSyncExternalStore(aiStore.subscribe, () => selector(aiStore.getState()), () => selector(aiStore.getState()));
+    store.acquire();
+    return () => store.release();
+  }, [store]);
+  return useSyncExternalStore(store.subscribe, () => selector(store.getState()), () => selector(store.getState()));
 }

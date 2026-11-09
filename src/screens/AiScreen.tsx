@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, LayoutChangeEvent, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Line, Path, Rect, Text as SvgText } from 'react-native-svg';
 import { Brain, CircleAlert, Gauge, Hand, Info, LucideIcon, ShieldCheck, Sparkles, TriangleAlert, Wand } from 'lucide-react-native';
@@ -6,14 +6,18 @@ import { colors, radius, shadow, type } from '../theme';
 import { useNav } from '../navigation/NavContext';
 import { PressableScale } from '../components/ui/PressableScale';
 import { Group, IconBadge, Row, ScreenHeader, SectionLabel, StatText } from '../components/ui/kit';
-import { AiAlert, AiCriterion, AiState, ControlMode, HorizonMetric, aiStore, useAi } from '../services/aiService';
+import {
+  AiAlert, AiCriterion, AiState, ControlMode, DEMO_DEVICE_ID, HorizonMetric, activeAiStore, setAiDemoMode, useAi, useAiDemoMode,
+} from '../services/aiService';
 import { Page } from './Page';
 import { VirtualSensorTab } from './ai/VirtualSensorTab';
+import { HabitsTab } from './ai/HabitsTab';
 
-type Tab = 'overview' | 'vts' | 'learning' | 'forecast' | 'control' | 'alerts';
+type Tab = 'overview' | 'vts' | 'habits' | 'learning' | 'forecast' | 'control' | 'alerts';
 const TABS: { key: Tab; label: string }[] = [
   { key: 'overview', label: 'Tổng quan' },
   { key: 'vts', label: 'Cảm biến ảo' },
+  { key: 'habits', label: 'Thói quen' },
   { key: 'learning', label: 'Học tập' },
   { key: 'forecast', label: 'Dự báo' },
   { key: 'control', label: 'Điều khiển' },
@@ -60,15 +64,33 @@ const show = (v: unknown): string => {
 
 export function AiScreen() {
   const { pop } = useNav();
+  const demo = useAiDemoMode();
   const ai = useAi((s) => s);
   const [tab, setTab] = useState<Tab>('overview');
   const activeAlerts = ai.alerts.active.length;
+  // Cảm biến ảo là Edge AI chạy trên ESP32 thật - không có bản mô phỏng => ẩn ở chế độ demo
+  const tabs = demo ? TABS.filter((t) => t.key !== 'vts') : TABS;
+  useEffect(() => () => setAiDemoMode(false), []);   // rời màn AI => lần sau mở lại luôn là tủ thật
+  const pickSource = (on: boolean) => {
+    if (on && tab === 'vts') setTab('overview');
+    setAiDemoMode(on);
+  };
 
   return (
     <Page>
       <ScreenHeader title="CoolBox AI Intelligence" onBack={pop} />
+      <View style={styles.source} accessibilityRole="radiogroup">
+        {[{ on: false, label: 'Tủ thật' }, { on: true, label: 'Demo mô phỏng' }].map((o) => (
+          <PressableScale key={o.label} onPress={() => pickSource(o.on)} pressedScale={0.97}
+            accessibilityRole="radio" accessibilityState={{ selected: demo === o.on }}
+            style={[styles.sourceItem, demo === o.on && (o.on ? styles.sourceDemoOn : styles.sourceOn)]}>
+            <Text style={[type.caption, { fontWeight: '700', color: demo === o.on ? '#fff' : colors.text }]}>{o.label}</Text>
+          </PressableScale>
+        ))}
+      </View>
+      {demo ? <DemoBanner ai={ai} /> : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 4 }}>
-        {TABS.map((t) => (
+        {tabs.map((t) => (
           <PressableScale key={t.key} onPress={() => setTab(t.key)} pressedScale={0.96}
             accessibilityRole="tab" accessibilityState={{ selected: tab === t.key }}
             style={[styles.chip, tab === t.key && styles.chipOn]}>
@@ -90,6 +112,7 @@ export function AiScreen() {
       {ai.connected ? (
         tab === 'overview' ? <Overview ai={ai} /> :
           tab === 'vts' ? <VirtualSensorTab ai={ai} /> :
+          tab === 'habits' ? <HabitsTab ai={ai} /> :
           tab === 'learning' ? <Learning ai={ai} /> :
             tab === 'forecast' ? <Forecast ai={ai} /> :
               tab === 'control' ? <Control ai={ai} /> : <Alerts ai={ai} />
@@ -383,7 +406,7 @@ function Control({ ai }: { ai: AiState }) {
     setMsg(null);
     setBusy(m);
     try {
-      await aiStore.setControlMode(m);
+      await activeAiStore().setControlMode(m);
       setMsg(`Đã gửi lệnh chuyển sang ${MODE_LABEL[m]}. Thiết bị áp dụng trong ~5 giây.`);
     } catch (e) {
       setMsg((e as Error).message);
@@ -497,6 +520,30 @@ function Criteria({ list }: { list: AiCriterion[] }) {
   );
 }
 
+/** Luôn hiện ở chế độ demo, trên mọi tab: số liệu bên dưới là MÔ PHỎNG, không phải số đo của tủ thật. */
+function DemoBanner({ ai }: { ai: AiState }) {
+  const updated = ai.demo?.updatedAt ?? null;
+  const stale = updated == null || Date.now() - updated > 3 * 60_000;
+  return (
+    <View style={styles.demoBanner} accessibilityRole="alert">
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <TriangleAlert size={18} color={DEMO_INK} strokeWidth={2.2} />
+        <Text style={[type.heading, { fontSize: 15, marginLeft: 8, color: DEMO_INK }]}>MÔ PHỎNG – không phải số đo thật</Text>
+      </View>
+      <Text style={[type.caption, { marginTop: 6, color: colors.text }]}>
+        Dữ liệu do backend sinh từ một tủ giả lập trên máy tính (thiết bị {DEMO_DEVICE_ID}), rồi chạy qua đúng quy trình AI
+        như tủ thật: học, kiểm định, triển khai, dự báo. Chỉ để minh họa; app không gửi lệnh nào ở chế độ này.
+      </Text>
+      {stale ? (
+        <Text style={[type.caption, { marginTop: 6, color: DEMO_INK }]}>
+          {updated == null ? 'Chưa có dữ liệu demo.' : `Demo dừng từ ${fmtTime(updated)}.`} Chạy trên máy tính:{' '}
+          python -m coolbox_ai demo
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 function Notice({ icon, text, tint = colors.secondary }: { icon: LucideIcon; text: string; tint?: string }) {
   const Icon = icon;
   return (
@@ -507,7 +554,13 @@ function Notice({ icon, text, tint = colors.secondary }: { icon: LucideIcon; tex
   );
 }
 
+const DEMO_INK = '#B25E00';   // cam đậm: đủ tương phản trên nền vàng nhạt
 const styles = StyleSheet.create({
+  source: { flexDirection: 'row', backgroundColor: colors.surface, borderRadius: radius.pill, padding: 4, marginBottom: 8, ...shadow.soft },
+  sourceItem: { flex: 1, alignItems: 'center', paddingVertical: 8, borderRadius: radius.pill },
+  sourceOn: { backgroundColor: colors.primary },
+  sourceDemoOn: { backgroundColor: colors.warning },
+  demoBanner: { backgroundColor: '#FFF4E5', borderRadius: radius.lg, padding: 14, marginBottom: 8, borderWidth: 1.5, borderColor: colors.warning },
   chip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.pill, backgroundColor: colors.surface, ...shadow.soft },
   chipOn: { backgroundColor: colors.primary },
   card: { backgroundColor: colors.surface, borderRadius: radius.lg, padding: 16, ...shadow.soft },

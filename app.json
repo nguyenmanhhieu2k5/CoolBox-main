@@ -21,9 +21,10 @@
     },
     "extra": {
       "eas": {
-        "projectId": "e28c0528-2009-45d3-917f-e2ed428186ba"
+        "projectId": "26a2c9fb-c1cf-4a83-b3a6-e8a4568a138b"
       }
     },
-    "owner": "ntduongs-team"
+    "owner": "ahieuu100",
+    "plugins": ["./plugins/withCmakeObjectPathMax"]
   }
 }
