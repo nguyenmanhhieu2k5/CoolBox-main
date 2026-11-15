@@ -11,7 +11,7 @@ import Animated, {
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
-import { Bell, Brain, CircleCheck, Thermometer, Wifi, WifiOff } from 'lucide-react-native';
+import { Bell, Brain, CircleCheck, MessageCircle, Thermometer, Wifi, WifiOff } from 'lucide-react-native';
 import { colors, radius, shadow, type } from '../theme';
 import { Motion, easeOutBack, easeOutCubic } from '../motion';
 import { useFridgeDoor } from '../motion/doorSequence';
@@ -94,30 +94,41 @@ export function HomeScreen() {
 
   const wifi = useCoolBox((s) => s.wifiConnected);
   const dense = l.height < 700;
+  // Header có chip Wi-Fi + 3 nút tròn: trên điện thoại hẹp thu nhỏ nút và bỏ nhãn chip để tiêu đề không bị bẻ dòng
+  const tight = l.width < 400;
+  const btn = tight ? 40 : 44;
+  const headerBtn = { width: btn, height: btn, borderRadius: btn / 2, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center', ...shadow.soft } as const;
 
   const header = (
     <Reveal progress={intro} from={0.2} to={0.48} rise={8} depth={0.98}>
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
         <View style={{ flexShrink: 1 }}>
-          <Text style={[type.title, dense && { fontSize: 24 }]}>CoolBox</Text>
+          <Text style={[type.title, dense && { fontSize: 24 }]} numberOfLines={1}>CoolBox</Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
             <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: mood.online ? colors.success : colors.warning, marginRight: 7 }} />
             <Text style={type.caption}>{mood.online ? 'Đang hoạt động' : 'Đang kết nối lại…'}</Text>
           </View>
         </View>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-          {l.wide ? null : <WifiChip connected={wifi} />}
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: tight ? 8 : 10, flexShrink: 0 }}>
+          {l.wide ? null : <WifiChip connected={wifi} compact={l.width < 460} size={btn} />}
+          <PressableScale
+            onPress={() => push('chat')}
+            accessibilityLabel="Trợ lý CoolBox"
+            style={headerBtn}
+          >
+            <MessageCircle size={20} color={colors.primary} strokeWidth={2} />
+          </PressableScale>
           <PressableScale
             onPress={() => push('ai')}
             accessibilityLabel="CoolBox AI Intelligence"
-            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center', ...shadow.soft }}
+            style={headerBtn}
           >
             <Brain size={20} color={colors.primary} strokeWidth={2} />
           </PressableScale>
           <PressableScale
             onPress={() => push('notifications')}
             accessibilityLabel="Thông báo"
-            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center', ...shadow.soft }}
+            style={headerBtn}
           >
             <Animated.View style={bellStyle}>
               <Bell size={20} color={colors.text} strokeWidth={2} />
@@ -371,7 +382,7 @@ function Controls({ l, intro, phase, openTemperature }: {
 const card = { backgroundColor: colors.surface, borderRadius: radius.lg, padding: 16, ...shadow.soft } as const;
 
 /** Wi-Fi state change is a real event: the icon pops in, and a lost link breathes amber. */
-function WifiState({ connected, variant = 'row' }: { connected: boolean; variant?: 'row' | 'chip' }) {
+function WifiState({ connected, variant = 'row', compact = false, size = 44 }: { connected: boolean; variant?: 'row' | 'chip'; compact?: boolean; size?: number }) {
   const pop = useSharedValue(1);
   const beat = useSharedValue(0);
   const first = useRef(true);
@@ -396,10 +407,10 @@ function WifiState({ connected, variant = 'row' }: { connected: boolean; variant
       <View
         accessible
         accessibilityLabel={connected ? 'Wi-Fi đã kết nối' : 'Wi-Fi mất kết nối'}
-        style={{ height: 44, minWidth: 44, borderRadius: 22, paddingHorizontal: connected ? 0 : 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: colors.surface, ...shadow.soft }}
+        style={{ height: size, minWidth: size, borderRadius: size / 2, paddingHorizontal: connected || compact ? 0 : 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: colors.surface, ...shadow.soft }}
       >
         {glyph}
-        {connected ? null : <Text style={[type.caption, { color: colors.warning, fontWeight: '700' }]}>Mất kết nối</Text>}
+        {connected || compact ? null : <Text style={[type.caption, { color: colors.warning, fontWeight: '700' }]}>Mất kết nối</Text>}
       </View>
     );
   }
@@ -411,7 +422,9 @@ function WifiState({ connected, variant = 'row' }: { connected: boolean; variant
   );
 }
 
-const WifiChip = ({ connected }: { connected: boolean }) => <WifiState connected={connected} variant="chip" />;
+const WifiChip = ({ connected, compact, size }: { connected: boolean; compact?: boolean; size?: number }) => (
+  <WifiState connected={connected} variant="chip" compact={compact} size={size} />
+);
 
 /** Cooling power as a compact label + bar, for the phone readout row. */
 function PowerMini({ phase }: { phase: CoolingPhase }) {

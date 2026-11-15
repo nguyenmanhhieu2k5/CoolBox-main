@@ -11,7 +11,8 @@ export type RouteKey =
   | 'deviceSetup'
   | 'profile'
   | 'about'
-  | 'ai';
+  | 'ai'
+  | 'chat';
 
 export const TABS: TabKey[] = ['home', 'stats', 'settings'];
 

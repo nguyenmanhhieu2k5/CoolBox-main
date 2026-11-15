@@ -28,6 +28,7 @@ import { DeviceSetupScreen } from '../screens/DeviceSetupScreen';
 import { ProfileScreen } from '../screens/ProfileScreen';
 import { AboutScreen } from '../screens/AboutScreen';
 import { AiScreen } from '../screens/AiScreen';
+import { ChatScreen } from '../screens/ChatScreen';
 
 const ROUTES: Record<RouteKey, React.ComponentType> = {
   temperature: TemperatureScreen,
@@ -39,6 +40,7 @@ const ROUTES: Record<RouteKey, React.ComponentType> = {
   profile: ProfileScreen,
   about: AboutScreen,
   ai: AiScreen,
+  chat: ChatScreen,
 };
 
 interface StackItem {
@@ -60,6 +62,7 @@ const KIND: Record<RouteKey, 'expand' | 'sheet' | 'push'> = {
   profile: 'push',
   about: 'push',
   ai: 'push',
+  chat: 'sheet',
 };
 
 /** Dev/test hook on web only: ?skip=1&tab=stats&push=temperature */

@@ -39,3 +39,6 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Gemini API key for the in-app chat (see .env.example)
+.env

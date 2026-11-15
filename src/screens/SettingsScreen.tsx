@@ -1,6 +1,6 @@
 import React from 'react';
 import { Text, View } from 'react-native';
-import { Bell, Brain, ChevronRight, Info, Lock, Settings2, Share2, SlidersHorizontal, User, Wifi } from 'lucide-react-native';
+import { Bell, Brain, ChevronRight, Info, Lock, MessageCircle, Settings2, Share2, SlidersHorizontal, User, Wifi } from 'lucide-react-native';
 import { colors, radius, shadow, type } from '../theme';
 import { useNav } from '../navigation/NavContext';
 import { useCoolBox } from '../state/useCoolBox';
@@ -47,6 +47,7 @@ export function SettingsScreen() {
       <Group>
         <Row icon={SlidersHorizontal} title="Chế độ hoạt động" value={MODE_LABEL[mode]} chevron onPress={() => push('mode')} />
         <Row icon={Brain} title="CoolBox AI Intelligence" subtitle="Dự báo, học tập, điều khiển thích nghi, cảnh báo" chevron onPress={() => push('ai')} />
+        <Row icon={MessageCircle} title="Trợ lý CoolBox" subtitle="Hỏi đáp về tủ và cách dùng app (Gemini)" chevron onPress={() => push('chat')} />
         <Row icon={Bell} title="Thông báo" value={unread ? `${unread} mới` : undefined} chevron onPress={() => push('notifications')} />
         <Row icon={Lock} title="Bảo mật" chevron onPress={() => push('security')} last />
       </Group>
