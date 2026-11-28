@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import 'react-native-reanimated';
 import { coolBox } from './src/services';
+import { startCoolingMonitor } from './src/services/coolingAlerts';
 import { Navigator } from './src/navigation/Navigator';
 import { WiFiDiscoveryScreen } from './src/screens/WiFiDiscoveryScreen';
 
@@ -18,7 +19,8 @@ export default function App() {
   useEffect(() => {
     if (wifiSetupComplete) {
       coolBox.start();
-      return () => coolBox.stop();
+      const stopMonitor = startCoolingMonitor();
+      return () => { stopMonitor(); coolBox.stop(); };
     }
   }, [wifiSetupComplete]);
 

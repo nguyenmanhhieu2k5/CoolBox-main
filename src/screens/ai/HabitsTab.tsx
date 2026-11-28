@@ -83,7 +83,8 @@ export function HabitsTab({ ai }: { ai: AiState }) {
       <Group style={{ marginTop: 14 }}>
         <Row icon={Sparkles} title="Điều chỉnh theo thói quen" last
           subtitle="AI tự đổi nhiệt độ mục tiêu theo giờ bạn hay dùng và làm lạnh trước để đúng giờ đã đủ lạnh. Bạn đổi tay thì AI nhường đến lần sau."
-          toggle={{ value: enabled, onChange: toggle }} />
+          toggle={activeAiStore().readOnly ? undefined : { value: enabled, onChange: toggle }}
+          value={activeAiStore().readOnly ? (enabled ? 'Bật' : 'Tắt') : undefined} />
       </Group>
       {busy ? <ActivityIndicator color={colors.primary} style={{ marginTop: 8 }} /> : null}
       {msg ? <Text style={[type.caption, styles.foot]}>{msg}</Text> : null}

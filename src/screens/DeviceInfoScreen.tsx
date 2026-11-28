@@ -15,6 +15,7 @@ export function DeviceInfoScreen() {
   const temp = useCoolBox((s) => s.currentTemperature);
   const power = useCoolBox((s) => s.coolingPower);
   const wifi = useCoolBox((s) => s.wifiConnected);
+  const tecDuty = useCoolBox((s) => s.tecDuty);
   const fw = Math.min(150, l.columnWidth * 0.36);
   const rows: [string, string][] = [
     ['Model', 'CB-001'],
@@ -22,6 +23,8 @@ export function DeviceInfoScreen() {
     ['Vi điều khiển', 'ESP32'],
     ['Địa chỉ IP', '192.168.1.18'],
     ['Trạng thái', wifi ? 'Đã kết nối' : 'Mất kết nối'],
+    // "Công suất làm lạnh" ở trên là mức hiển thị (PWM TEC_FULL_DUTY % = 100 %); đây là duty thật
+    ['PWM sò thực tế', tecDuty == null ? '—' : `${Math.round(tecDuty)}%`],
   ];
   return (
     <Page>

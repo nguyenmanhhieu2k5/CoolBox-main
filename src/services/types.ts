@@ -1,3 +1,5 @@
+import type { ForecastInput } from './temperatureForecast';
+
 export type OperatingMode = 'auto' | 'fast' | 'eco';
 
 export type CoolingStatus = 'cooling' | 'reached' | 'off';
@@ -23,14 +25,17 @@ export interface CoolBoxNotification {
 }
 
 export interface CoolBoxState {
+  forecastInput?: ForecastInput;
   currentTemperature: number;
   targetTemperature: number;
   peltierOn: boolean;
   fanOn: boolean;
   /** 0-100 */
   fanSpeed: number;
-  /** 0-100 */
+  /** 0-100. Mức làm lạnh HIỂN THỊ (xem services/tecLevel.ts), không phải duty PWM thật. */
   coolingPower: number;
+  /** Duty PWM THẬT của sò (%) do ESP32 báo về; chưa có số liệu thì undefined. */
+  tecDuty?: number;
   wifiConnected: boolean;
   autoMode: boolean;
   selectedMode: OperatingMode;

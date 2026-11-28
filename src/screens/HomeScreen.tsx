@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Text, View } from 'react-native';
+import { ScrollView, Text, View } from 'react-native';
 import Animated, {
   cancelAnimation,
   interpolate,
@@ -11,7 +11,7 @@ import Animated, {
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
-import { Bell, Brain, CircleCheck, MessageCircle, Thermometer, Wifi, WifiOff } from 'lucide-react-native';
+import { Bell, CircleCheck, MessageCircle, Thermometer, Wifi, WifiOff } from 'lucide-react-native';
 import { colors, radius, shadow, type } from '../theme';
 import { Motion, easeOutBack, easeOutCubic } from '../motion';
 import { useFridgeDoor } from '../motion/doorSequence';
@@ -27,6 +27,9 @@ import { RollingNumber } from '../components/ui/RollingNumber';
 import { PulsingSnow, SpinningFan } from '../components/ui/Motion';
 import { Slider } from '../components/ui/Slider';
 import { Page } from './Page';
+import { HomeAiSummary } from './ai/HomeAiSummary';
+import { CoolingMonitorCard } from './ai/CoolingMonitorCard';
+import { useCoolingAlerts } from '../services/coolingAlerts';
 import { SWING_PAD, VB_H, VB_W } from '../components/fridge/geometry';
 
 /** BottomNavigation: bar height 66 + 6 gap above the inset + breathing room */
@@ -48,7 +51,9 @@ export function HomeScreen() {
   const { intro, push } = useNav();
   const target = useCoolBox((s) => s.targetTemperature);
   const temp = useCoolBox((s) => s.currentTemperature);
-  const unread = useCoolBox((s) => s.notifications.filter((n) => !n.read).length);
+  const monitor = useCoolingAlerts();
+  const unread = useCoolBox((s) => s.notifications.filter((n) => !n.read).length)
+    + monitor.events.filter(e => e.at > monitor.readThrough).length;
   const mood = useApplianceMood();
 
   const door = useSharedValue(0);
@@ -56,7 +61,7 @@ export function HomeScreen() {
   // Home swings the door wide (inner liner visible); Splash keeps its 90° choreography.
   const doorState = useFridgeDoor(door, { openDeg: Motion.physics.doorWideDeg, overshootDeg: Motion.physics.doorWideOvershootDeg });
 
-  const heroRef = useRef<View>(null);
+  const heroRef = useRef<React.ComponentRef<typeof View>>(null);
   const measureHero = () =>
     heroRef.current?.measureInWindow((x, y, w, h) => {
       if (w > 0) sharedRects.setHero({ x, y, w, h });
@@ -94,7 +99,7 @@ export function HomeScreen() {
 
   const wifi = useCoolBox((s) => s.wifiConnected);
   const dense = l.height < 700;
-  // Header có chip Wi-Fi + 3 nút tròn: trên điện thoại hẹp thu nhỏ nút và bỏ nhãn chip để tiêu đề không bị bẻ dòng
+  // Thu gọn chip Wi-Fi và các nút trên điện thoại hẹp.
   const tight = l.width < 400;
   const btn = tight ? 40 : 44;
   const headerBtn = { width: btn, height: btn, borderRadius: btn / 2, backgroundColor: colors.surface, alignItems: 'center', justifyContent: 'center', ...shadow.soft } as const;
@@ -117,13 +122,6 @@ export function HomeScreen() {
             style={headerBtn}
           >
             <MessageCircle size={20} color={colors.primary} strokeWidth={2} />
-          </PressableScale>
-          <PressableScale
-            onPress={() => push('ai')}
-            accessibilityLabel="CoolBox AI Intelligence"
-            style={headerBtn}
-          >
-            <Brain size={20} color={colors.primary} strokeWidth={2} />
           </PressableScale>
           <PressableScale
             onPress={() => push('notifications')}
@@ -193,6 +191,8 @@ export function HomeScreen() {
             <Reveal progress={intro} from={0.46} to={0.7} rise={8} depth={0.96} settle style={{ alignItems: 'flex-start', marginTop: 12 }}>
               <StatusPill />
             </Reveal>
+            <HomeAiSummary />
+            <CoolingMonitorCard />
             <Controls l={l} intro={intro} phase={mood.phase} openTemperature={openTemperature} />
           </View>
         </View>
@@ -200,8 +200,6 @@ export function HomeScreen() {
     );
   }
 
-  // PHONE: one fixed screen, no scrolling. Header → readout → fridge stage (takes all the room
-  // that is left) → controls dock. The tab bar's footprint is reserved so nothing sits under it.
   return (
     <PhoneFrame l={l}>
       {header}
@@ -219,6 +217,8 @@ export function HomeScreen() {
       <Reveal progress={intro} from={0.46} to={0.7} rise={8} depth={0.96} settle style={{ alignItems: 'flex-start', marginTop: dense ? 4 : 8 }}>
         <StatusPill />
       </Reveal>
+      <HomeAiSummary />
+      <CoolingMonitorCard />
 
       <StageArea style={fridgeStyle}>
         {(w, h) => (
@@ -231,12 +231,13 @@ export function HomeScreen() {
   );
 }
 
-/** Fixed (non-scrolling) screen frame: safe-area top, tab-bar footprint at the bottom, capped column. */
+/** Allow scrolling when the forecast and controls exceed the available height. */
 function PhoneFrame({ l, children }: { l: ReturnType<typeof useLayout>; children: React.ReactNode }) {
   return (
-    <View style={{ flex: 1, alignItems: 'center', paddingTop: l.insets.top + 4, paddingBottom: l.insets.bottom + TAB_BAR_FOOTPRINT }}>
-      <View style={{ flex: 1, width: Math.min(l.columnWidth, 560), paddingHorizontal: 16 }}>{children}</View>
-    </View>
+    <ScrollView style={{ flex: 1 }} showsVerticalScrollIndicator={false}
+      contentContainerStyle={{ flexGrow: 1, alignItems: 'center', paddingTop: l.insets.top + 4, paddingBottom: l.insets.bottom + TAB_BAR_FOOTPRINT }}>
+      <View style={{ flexGrow: 1, width: Math.min(l.columnWidth, 560), paddingHorizontal: 16 }}>{children}</View>
+    </ScrollView>
   );
 }
 
@@ -245,7 +246,7 @@ function StageArea({ style, children }: { style: React.ComponentProps<typeof Ani
   const [size, setSize] = useState({ w: 0, h: 0 });
   return (
     <View
-      style={{ flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 0 }}
+      style={{ flexGrow: 1, flexBasis: 0, alignItems: 'center', justifyContent: 'center', minHeight: (VB_H + 2 * SWING_PAD.y) * 120 / VB_W + 4 }}
       onLayout={(e) => {
         const { width, height } = e.nativeEvent.layout;
         setSize((p) => (Math.abs(p.w - width) < 1 && Math.abs(p.h - height) < 1 ? p : { w: width, h: height }));
@@ -350,7 +351,7 @@ function Controls({ l, intro, phase, openTemperature }: {
       <Reveal progress={intro} from={0.56} to={0.8} rise={10} depth={0.97}>
         <View style={{ marginTop: 18, paddingHorizontal: 4 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Text style={type.caption}>Công suất sò lạnh</Text>
+            <Text style={type.caption}>Mức làm lạnh</Text>
             <Text style={[type.caption, { color: colors.text, fontVariant: ['tabular-nums'] }]}>{Math.round(power)}%</Text>
           </View>
           <Slider value={power} onChange={actions.setPeltierPower} />
@@ -430,9 +431,9 @@ const WifiChip = ({ connected, compact, size }: { connected: boolean; compact?: 
 function PowerMini({ phase }: { phase: CoolingPhase }) {
   const power = useCoolBox((s) => s.coolingPower);
   return (
-    <View style={{ width: 128 }} accessible accessibilityLabel={`Công suất ${Math.round(power)} phần trăm`}>
+    <View style={{ width: 128 }} accessible accessibilityLabel={`Mức làm lạnh ${Math.round(power)} phần trăm`}>
       <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline' }}>
-        <Text style={[type.caption, { fontSize: 12 }]}>Công suất</Text>
+        <Text style={[type.caption, { fontSize: 12 }]}>Mức làm lạnh</Text>
         <Text style={[type.caption, { fontSize: 12, color: colors.text, fontWeight: '700', fontVariant: ['tabular-nums'] }]}>{Math.round(power)}%</Text>
       </View>
       <PowerBar value={power} calm={phase === 'reached'} mt={6} />
@@ -464,7 +465,7 @@ function Dock({ l, intro, phase, openTemperature, dense }: {
           icon={<SpinningFan on={fanOn} speed={fanSpeed} size={22} color={fanOn ? colors.primary : '#9AA3B2'} />} />
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: dense ? 6 : 10, paddingHorizontal: 4 }}>
-        <Text style={[type.caption, { width: 90 }]}>Công suất TEC</Text>
+        <Text style={[type.caption, { width: 90 }]}>Mức làm lạnh</Text>
         <View style={{ flex: 1 }}>
           <Slider value={power} onChange={actions.setPeltierPower} />
         </View>

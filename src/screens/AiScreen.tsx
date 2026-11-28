@@ -7,13 +7,18 @@ import { useNav } from '../navigation/NavContext';
 import { PressableScale } from '../components/ui/PressableScale';
 import { Group, IconBadge, Row, ScreenHeader, SectionLabel, StatText } from '../components/ui/kit';
 import {
-  AiAlert, AiCriterion, AiState, ControlMode, DEMO_DEVICE_ID, HorizonMetric, activeAiStore, setAiDemoMode, useAi, useAiDemoMode,
+  AiAlert, AiCriterion, AiSource, AiState, ControlMode, DEMO_DEVICE_ID, HorizonMetric, activeAiStore, setAiSource, useAi, useAiSource,
 } from '../services/aiService';
 import { Page } from './Page';
 import { VirtualSensorTab } from './ai/VirtualSensorTab';
 import { HabitsTab } from './ai/HabitsTab';
 
 type Tab = 'overview' | 'vts' | 'habits' | 'learning' | 'forecast' | 'control' | 'alerts';
+const SOURCES: { key: AiSource; label: string }[] = [
+  { key: 'pretrained', label: 'AI đã học' },
+  { key: 'device', label: 'Tủ thật' },
+  { key: 'liveDemo', label: 'Demo trực tuyến' },
+];
 const TABS: { key: Tab; label: string }[] = [
   { key: 'overview', label: 'Tổng quan' },
   { key: 'vts', label: 'Cảm biến ảo' },
@@ -64,31 +69,34 @@ const show = (v: unknown): string => {
 
 export function AiScreen() {
   const { pop } = useNav();
-  const demo = useAiDemoMode();
+  const source = useAiSource();
   const ai = useAi((s) => s);
   const [tab, setTab] = useState<Tab>('overview');
   const activeAlerts = ai.alerts.active.length;
   // Cảm biến ảo là Edge AI chạy trên ESP32 thật - không có bản mô phỏng => ẩn ở chế độ demo
-  const tabs = demo ? TABS.filter((t) => t.key !== 'vts') : TABS;
-  useEffect(() => () => setAiDemoMode(false), []);   // rời màn AI => lần sau mở lại luôn là tủ thật
-  const pickSource = (on: boolean) => {
-    if (on && tab === 'vts') setTab('overview');
-    setAiDemoMode(on);
+  const tabs = source === 'device' ? TABS : TABS.filter((t) => t.key !== 'vts');
+  const ready = source === 'pretrained' || ai.connected;
+  useEffect(() => () => setAiSource('pretrained'), []);
+  const pickSource = (next: AiSource) => {
+    if (next !== 'device' && tab === 'vts') setTab('overview');
+    setAiSource(next);
   };
 
   return (
     <Page>
       <ScreenHeader title="CoolBox AI Intelligence" onBack={pop} />
       <View style={styles.source} accessibilityRole="radiogroup">
-        {[{ on: false, label: 'Tủ thật' }, { on: true, label: 'Demo mô phỏng' }].map((o) => (
-          <PressableScale key={o.label} onPress={() => pickSource(o.on)} pressedScale={0.97}
-            accessibilityRole="radio" accessibilityState={{ selected: demo === o.on }}
-            style={[styles.sourceItem, demo === o.on && (o.on ? styles.sourceDemoOn : styles.sourceOn)]}>
-            <Text style={[type.caption, { fontWeight: '700', color: demo === o.on ? '#fff' : colors.text }]}>{o.label}</Text>
+        {SOURCES.map((o) => (
+          <PressableScale key={o.key} onPress={() => pickSource(o.key)} pressedScale={0.97}
+            accessibilityRole="radio" accessibilityState={{ selected: source === o.key }}
+            style={[styles.sourceItem, source === o.key && (source === 'liveDemo' ? styles.sourceDemoOn : styles.sourceOn)]}>
+            <Text style={[type.caption, { fontWeight: '700', color: source === o.key ? '#fff' : colors.text }]}>{o.label}</Text>
           </PressableScale>
         ))}
       </View>
-      {demo ? <DemoBanner ai={ai} /> : null}
+      {ai.recording ? (
+        <Notice icon={Info} text={`${ai.demo?.simulated ? 'Mô phỏng' : ai.recording.deviceId} · Số đo đã lưu lúc ${fmtTime(ai.recording.lastSampleAt)}.`} />
+      ) : source === 'liveDemo' ? <LiveDemoBanner updated={ai.demo?.updatedAt ?? null} /> : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 4 }}>
         {tabs.map((t) => (
           <PressableScale key={t.key} onPress={() => setTab(t.key)} pressedScale={0.96}
@@ -101,7 +109,7 @@ export function AiScreen() {
         ))}
       </ScrollView>
 
-      {!ai.connected && !ai.error ? (
+      {!ready && !ai.error ? (
         <View style={{ alignItems: 'center', marginTop: 40 }}>
           <ActivityIndicator color={colors.primary} />
           <Text style={[type.caption, { marginTop: 10 }]}>Đang kết nối dữ liệu AI…</Text>
@@ -109,13 +117,13 @@ export function AiScreen() {
       ) : null}
       {ai.error ? <Notice icon={CircleAlert} tint={colors.danger} text={`Không đọc được dữ liệu AI: ${ai.error}`} /> : null}
 
-      {ai.connected ? (
+      {ready ? (
         tab === 'overview' ? <Overview ai={ai} /> :
           tab === 'vts' ? <VirtualSensorTab ai={ai} /> :
-          tab === 'habits' ? <HabitsTab ai={ai} /> :
+          tab === 'habits' ? <HabitsTab key={source} ai={ai} /> :
           tab === 'learning' ? <Learning ai={ai} /> :
             tab === 'forecast' ? <Forecast ai={ai} /> :
-              tab === 'control' ? <Control ai={ai} /> : <Alerts ai={ai} />
+              tab === 'control' ? <Control key={source} ai={ai} /> : <Alerts ai={ai} />
       ) : null}
     </Page>
   );
@@ -170,7 +178,7 @@ function Overview({ ai }: { ai: AiState }) {
               value={f.status === 'ok' ? 'bình thường' : 'thấp'}
               subtitle={(f.reasons ?? []).join(' · ') || `Khoảng dự báo = ±phân vị 90% sai số kiểm định của mô hình v${f.modelVersion}`} />
           </Group>
-          <Text style={[type.caption, styles.foot]}>Dự báo trên cùng thang nhiệt độ hiển thị của tủ, cập nhật mỗi phút ({fmtTime(f.madeAt)}).</Text>
+          <Text style={[type.caption, styles.foot]}>Dự báo theo nhiệt độ hiển thị của tủ tại {fmtTime(f.madeAt)}.</Text>
         </>
       )}
       {ai.alerts.active.length ? (
@@ -202,7 +210,7 @@ function Learning({ ai }: { ai: AiState }) {
         <Row title="Phiên vận hành" value={d ? String(d.sessions) : '—'} />
         <Row title="Mẫu hợp lệ" value={d ? `${d.samplesUsable.toLocaleString()} / ${d.samplesTotal.toLocaleString()}` : '—'} />
         <Row title="Giờ dữ liệu hợp lệ" value={fmt(d?.usableHours, 1, ' h')} />
-        <Row title="Cập nhật mô hình gần nhất" value={fmtTime(m?.deployedAt)} last />
+        <Row title="Lần kiểm định gần nhất" value={fmtTime(m?.lastEvaluation?.at)} last />
       </Group>
 
       {!m?.version && d?.criteria ? (
@@ -212,6 +220,13 @@ function Learning({ ai }: { ai: AiState }) {
         </>
       ) : null}
 
+      {!m?.version && m?.lastEvaluation?.decision === 'rejected' ? (
+        <Group style={{ marginTop: 12 }}>
+          <Row title="Chưa đạt kiểm định" subtitle={m.lastEvaluation.reason}
+            value={m.lastEvaluation.candidate != null ? `v${m.lastEvaluation.candidate}` : '—'} />
+          <Row title="Thời lượng kiểm định" value={fmt(m.lastEvaluation.holdoutMinutes, 0, ' phút')} last />
+        </Group>
+      ) : null}
       {m?.version ? (
         <>
           <SectionLabel>SAI SỐ DỰ BÁO (°C, nhiệt độ cảm biến)</SectionLabel>
@@ -419,7 +434,8 @@ function Control({ ai }: { ai: AiState }) {
     <View>
       <View style={{ gap: 10, marginTop: 14 }}>
         {MODES.map((m) => {
-          const locked = m.key === 'ai' && !eligible;
+          const ineligible = m.key === 'ai' && !eligible;
+          const locked = activeAiStore().readOnly || ineligible;
           const selected = mode === m.key;
           return (
             <PressableScale key={m.key} disabled={locked || busy != null} onPress={() => choose(m.key)} pressedScale={0.98}
@@ -428,7 +444,7 @@ function Control({ ai }: { ai: AiState }) {
               <IconBadge icon={m.icon} tint={selected ? '#fff' : colors.primary} bg={selected ? colors.primary : colors.primarySoft} size={44} />
               <View style={{ flex: 1, marginLeft: 14 }}>
                 <Text style={{ ...type.heading, fontSize: 16 }}>{m.title}</Text>
-                <Text style={[type.caption, { marginTop: 2 }]}>{locked ? 'Chưa đủ điều kiện an toàn / chất lượng mô hình' : m.desc}</Text>
+                <Text style={[type.caption, { marginTop: 2 }]}>{ineligible ? 'Chưa đủ điều kiện an toàn / chất lượng mô hình' : m.desc}</Text>
               </View>
               {busy === m.key ? <ActivityIndicator color={colors.primary} /> : null}
             </PressableScale>
@@ -520,10 +536,13 @@ function Criteria({ list }: { list: AiCriterion[] }) {
   );
 }
 
-/** Luôn hiện ở chế độ demo, trên mọi tab: số liệu bên dưới là MÔ PHỎNG, không phải số đo của tủ thật. */
-function DemoBanner({ ai }: { ai: AiState }) {
-  const updated = ai.demo?.updatedAt ?? null;
-  const stale = updated == null || Date.now() - updated > 3 * 60_000;
+function LiveDemoBanner({ updated }: { updated: number | null }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const stale = updated == null || now - updated > 3 * 60_000;
   return (
     <View style={styles.demoBanner} accessibilityRole="alert">
       <View style={{ flexDirection: 'row', alignItems: 'center' }}>

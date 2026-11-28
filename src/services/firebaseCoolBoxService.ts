@@ -1,6 +1,8 @@
-import { ref, onValue, set } from 'firebase/database';
+import { ref, onValue } from 'firebase/database';
 import { database } from '../config/firebase';
 import { CommandFields, writeCommand } from './commands';
+import { dutyToLevel, levelToDuty } from './tecLevel';
+import type { ForecastInput, ThermalReading } from './temperatureForecast';
 import {
   CoolBoxNotification,
   CoolBoxService,
@@ -31,6 +33,13 @@ const CARRY_MS = 6000;
  * (mất mạng, TEC bị khóa, ...) thì app hiện lại giá trị thật của thiết bị.
  */
 const PENDING_MS = 10000;
+/**
+ * Không có lastUpdate mới trong khoảng này => coi tủ mất kết nối.
+ * Firmware chỉ gửi /state khi có thay đổi, nếu không thì 30 s/lần (CBCLOUD_STATE_HEARTBEAT_MS).
+ * Ngưỡng cũ 15 s nhỏ hơn 30 s nên lúc nhiệt độ ổn định app báo "Mất kết nối" giả rồi lại tự hết.
+ * 45 s = heartbeat 30 s + 15 s dự phòng cho trễ mạng / HTTPS.
+ */
+const STALE_MS = 45000;
 
 /** Các trường app hiển thị trước khi thiết bị xác nhận (cập nhật lạc quan). */
 type PendingKey = 'targetTemperature' | 'coolingPower' | 'peltierOn' | 'fanSpeed' | 'fanOn' | 'autoMode';
@@ -60,6 +69,10 @@ function sameValue(key: PendingKey, a: unknown, b: unknown) {
 
 interface FirebaseDeviceState {
   temperature: number | null;
+  temperatureReal?: number | null;
+  sensorOk?: boolean;
+  boot?: string;
+  ts?: number;
   targetTemperature: number;
   peltierOn: boolean;
   peltierPercent: number;
@@ -94,13 +107,13 @@ export class FirebaseCoolBoxService implements CoolBoxService {
   private listeners = new Set<Listener>();
   private deviceId: string;
   private stateRef: any;
-  private commandsRef: any;
   private unsubscribeState: (() => void) | null = null;
   private idCounter = 100;
   private lastStatus: CoolingStatus;
   private isStarted = false;
   private lastSeenValue: number | null = null;
   private lastSeenAt = 0;
+  private forecastHistory: ThermalReading[] = [];
   private staleTimer: ReturnType<typeof setInterval> | null = null;
 
   /** Giá trị THẬT do ESP32 báo về lần gần nhất (để trả lại khi giá trị lạc quan hết hạn). */
@@ -118,7 +131,6 @@ export class FirebaseCoolBoxService implements CoolBoxService {
   constructor(deviceId: string = 'coolbox-001') {
     this.deviceId = deviceId;
     this.stateRef = ref(database, `devices/${deviceId}/state`);
-    this.commandsRef = ref(database, `devices/${deviceId}/commands`);
 
     const base = {
       currentTemperature: 20,
@@ -171,17 +183,10 @@ export class FirebaseCoolBoxService implements CoolBoxService {
       }
     );
     this.staleTimer = setInterval(() => {
-      if (this.lastSeenAt && Date.now() - this.lastSeenAt > 15000 && this.state.wifiConnected) {
+      if (this.lastSeenAt && Date.now() - this.lastSeenAt > STALE_MS && this.state.wifiConnected) {
         this.commit({ wifiConnected: false });
       }
     }, 5000);
-
-    // Khởi tạo commands node nếu chưa có
-    await set(this.commandsRef, {
-      timestamp: Date.now()
-    }).catch((err) => {
-      console.error('[FirebaseService] Failed to initialize commands:', err);
-    });
 
     this.commit({ wifiConnected: true });
     this.pushNotification('wifi-on', 'Đã kết nối Firebase', 'Sẵn sàng điều khiển thiết bị', 'system');
@@ -215,16 +220,18 @@ export class FirebaseCoolBoxService implements CoolBoxService {
   }
 
   // Firmware: đặt công suất sò / quạt => chuyển sang THỦ CÔNG (cbhwSetTecPercent / cbhwSetFanPercent).
+  // coolingPower trên app là MỨC LÀM LẠNH; lệnh gửi xuống ESP32 là duty THẬT (xem tecLevel.ts).
+  // Giá trị lạc quan là mức của chính duty sẽ gửi, nên khớp đúng với số ESP32 báo về.
   setPeltier(on: boolean) {
-    const percent = on ? this.state.coolingPower || 70 : 0;
-    this.optimistic({ peltierOn: on && percent > 0, coolingPower: percent, autoMode: false });
-    this.queueCommand({ peltier: { on, percent } });
+    const duty = on ? levelToDuty(this.state.coolingPower || 70) : 0;
+    this.optimistic({ peltierOn: on && duty > 0, coolingPower: dutyToLevel(duty), autoMode: false });
+    this.queueCommand({ peltier: { on, percent: duty } });
   }
 
-  setPeltierPower(percent: number) {
-    const power = Math.round(clamp(percent, 0, 100));
-    this.optimistic({ peltierOn: power > 0, coolingPower: power, autoMode: false });
-    this.queueCommand({ peltier: { on: power > 0, percent: power } });
+  setPeltierPower(level: number) {
+    const duty = levelToDuty(clamp(level, 0, 100));
+    this.optimistic({ peltierOn: duty > 0, coolingPower: dutyToLevel(duty), autoMode: false });
+    this.queueCommand({ peltier: { on: duty > 0, percent: duty } });
   }
 
   setFan(on: boolean) {
@@ -263,8 +270,29 @@ export class FirebaseCoolBoxService implements CoolBoxService {
 
   // ---- private methods ----------------------------------------------------
 
+  private readForecastInput(data: FirebaseDeviceState): ForecastInput | undefined {
+    const { temperatureReal: temp, temperature: display, peltierPercent: duty, boot, ts } = data;
+    if (!data.sensorOk || !boot || typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0 ||
+        typeof temp !== 'number' || !Number.isFinite(temp) || typeof display !== 'number' ||
+        !Number.isFinite(display) || !Number.isFinite(duty) || duty < 0 || duty > 100) {
+      this.forecastHistory = [];
+      return undefined;
+    }
+    const current = { ts, boot, temp, display, duty };
+    this.forecastHistory = this.forecastHistory.filter(r => r.boot === boot && r.ts < ts && ts - r.ts <= 90_000);
+    let previous: ThermalReading | undefined;
+    for (const reading of this.forecastHistory) {
+      const age = ts - reading.ts;
+      if (age >= 30_000 && (!previous || Math.abs(age - 60_000) < Math.abs(ts - previous.ts - 60_000))) {
+        previous = reading;
+      }
+    }
+    this.forecastHistory.push(current);
+    return { deviceId: this.deviceId, current, previous };
+  }
+
   private handleStateUpdate(data: FirebaseDeviceState) {
-    const next: Partial<CoolBoxState> = {};
+    const next: Partial<CoolBoxState> = { forecastInput: this.readForecastInput(data) };
 
     // Temperature
     if (data.temperature !== null && typeof data.temperature === 'number') {
@@ -288,7 +316,8 @@ export class FirebaseCoolBoxService implements CoolBoxService {
       next.peltierOn = data.peltierOn;
     }
     if (typeof data.peltierPercent === 'number') {
-      next.coolingPower = data.peltierPercent;
+      next.tecDuty = data.peltierPercent; // duty thật
+      next.coolingPower = dutyToLevel(data.peltierPercent); // mức làm lạnh hiển thị
     }
 
     // Fan
@@ -302,7 +331,7 @@ export class FirebaseCoolBoxService implements CoolBoxService {
       next.wifiConnected = data.wifiConnected;
     }
 
-    // Check if data is stale (older than 30 seconds)
+    // Mốc để staleTimer biết tủ còn gửi dữ liệu (xem STALE_MS)
     if (data.lastUpdate !== this.lastSeenValue) {
       this.lastSeenValue = data.lastUpdate;
       this.lastSeenAt = Date.now();

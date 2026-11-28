@@ -25,6 +25,10 @@
       }
     },
     "owner": "ahieuu100",
-    "plugins": ["./plugins/withCmakeObjectPathMax"]
+    "plugins": [
+      "./plugins/withCmakeObjectPathMax",
+      "./plugins/withRoomKeepRules",
+      "expo-background-task"
+    ]
   }
 }

@@ -4,6 +4,7 @@
  */
 import type { CoolBoxState } from './types';
 import { TARGET_MAX, TARGET_MIN } from './types';
+import { TEC_FULL_DUTY } from './tecLevel';
 import type { AiState } from './aiService';
 
 const MODE_LABEL: Record<string, string> = { auto: 'Tự động', fast: 'Làm lạnh nhanh', eco: 'Tiết kiệm điện' };
@@ -50,7 +51,8 @@ function deviceSection(d: CoolBoxState | null): string[] {
     `- Nhiệt độ mục tiêu: ${deg(d.targetTemperature)} (cho phép ${TARGET_MIN}–${TARGET_MAX} °C)`,
     `- Trạng thái: ${STATUS_LABEL[d.status] ?? d.status ?? 'không rõ'}`,
     `- Chế độ: ${MODE_LABEL[d.selectedMode] ?? d.selectedMode ?? 'không rõ'}${d.autoMode ? ' (tự động điều chỉnh công suất)' : ''}`,
-    `- Sò lạnh Peltier (TEC): ${d.peltierOn ? 'đang bật' : 'đang tắt'}, công suất ${pct(d.coolingPower)}`,
+    `- Sò lạnh Peltier (TEC): ${d.peltierOn ? 'đang bật' : 'đang tắt'}, mức làm lạnh trên app ${pct(d.coolingPower)} ` +
+      `(PWM thật ${pct(d.tecDuty)}; app quy ước PWM ${TEC_FULL_DUTY} % trở lên = mức 100 %)`,
     `- Quạt: ${d.fanOn ? 'đang bật' : 'đang tắt'}, tốc độ ${pct(d.fanSpeed)}`,
     `- Wi-Fi của tủ: ${d.wifiConnected ? 'đã kết nối' : 'mất kết nối'}`,
   ];
@@ -65,7 +67,7 @@ function deviceSection(d: CoolBoxState | null): string[] {
 }
 
 function aiSection(ai: AiState | null, now: number): string[] {
-  if (!ai || !ai.connected) return ['Chưa đọc được dữ liệu AI (backend chưa chạy hoặc chưa kết nối).'];
+  if (!ai || (!ai.connected && !ai.recording)) return ['Chưa đọc được dữ liệu AI (backend chưa chạy hoặc chưa kết nối).'];
   const lines: string[] = [];
   if (ai.device.controlMode) {
     lines.push(`- Chế độ điều khiển của tủ: ${CONTROL_LABEL[ai.device.controlMode] ?? ai.device.controlMode}${ai.device.aiApplied ? ', AI đang được áp dụng' : ''}`);
@@ -126,7 +128,7 @@ function aiSection(ai: AiState | null, now: number): string[] {
   if (ai.vts.diag && ai.vts.diag.sensor !== 'ok') {
     lines.push(`- Chẩn đoán cảm biến: ${ai.vts.diag.sensor} (${ai.vts.diag.flags.join(', ') || 'không có cờ'})`);
   }
-  if (ai.demo) lines.push(`- LƯU Ý: dữ liệu AI hiện là DEMO MÔ PHỎNG (${ai.demo.label}), không phải tủ thật.`);
+  if (ai.demo?.simulated) lines.push(`- Nguồn mô phỏng: ${ai.demo.label}.`);
   return lines;
 }
 
@@ -157,7 +159,11 @@ export function buildSystemInstruction(device: CoolBoxState | null, ai: AiState 
     `DỮ LIỆU TỦ (cập nhật lúc ${stamp}):`,
     ...deviceSection(device),
     '',
-    'DỮ LIỆU AI CỦA TỦ:',
+    ai?.demo?.simulated
+      ? 'DỮ LIỆU AI MÔ PHỎNG. Khi trích số liệu phần này, ghi rõ là mô phỏng. Chỉ dùng phần DỮ LIỆU TỦ ở trên để trả lời về thiết bị thật.'
+      : ai?.recording
+        ? `DỮ LIỆU AI ĐÃ LƯU CỦA ${ai.recording.deviceId} (${new Date(ai.recording.lastSampleAt).toLocaleString('vi-VN')}). Dùng phần DỮ LIỆU TỦ cho trạng thái hiện tại.`
+        : 'DỮ LIỆU AI CỦA TỦ:',
     ...aiSection(ai, now),
     '',
     'HƯỚNG DẪN NHANH CÁC MÀN HÌNH APP:',

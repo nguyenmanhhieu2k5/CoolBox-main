@@ -4,6 +4,7 @@ import { Bell, CircleAlert, CircleCheck, Info, LucideIcon, Power, Snowflake, Wif
 import { colors, radius, shadow, type } from '../theme';
 import { useNav } from '../navigation/NavContext';
 import { actions, useCoolBox } from '../state/useCoolBox';
+import { coolingNotifications, markCoolingRead, useCoolingAlerts } from '../services/coolingAlerts';
 import type { CoolBoxNotification, NotificationKind } from '../services';
 import { PressableScale } from '../components/ui/PressableScale';
 import { ScreenHeader } from '../components/ui/kit';
@@ -36,10 +37,10 @@ function ago(at: number) {
 
 export function NotificationsScreen() {
   const { pop } = useNav();
-  const all = useCoolBox((s) => s.notifications);
+  const all = [...useCoolBox(s => s.notifications), ...coolingNotifications(useCoolingAlerts())].sort((a,b) => b.at-a.at);
   const [filter, setFilter] = useState<Filter>('all');
   useEffect(() => {
-    const t = setTimeout(actions.markRead, 1200); // read once the user has seen them
+    const t = setTimeout(() => { actions.markRead(); markCoolingRead(); }, 1200);
     return () => clearTimeout(t);
   }, []);
   const list = all.filter((n) => filter === 'all' || n.category === filter);

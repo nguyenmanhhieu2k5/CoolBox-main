@@ -2,6 +2,8 @@ import { onValue, ref, update } from 'firebase/database';
 import { useEffect, useSyncExternalStore } from 'react';
 import { database } from '../config/firebase';
 import { ObjectCommand, writeCommand } from './commands';
+import recordedSession from './pretrained.json';
+import type { HomeModel } from './temperatureForecast';
 import {
   CommandAck, Diagnostics, ObjectProfile, ThermalLearning, VirtualSensor, VtsHistory,
   parseAck, parseDiagnostics, parseHistory, parseLearning, parseProfile, parseVirtualSensor,
@@ -9,7 +11,7 @@ import {
 
 /**
  * CoolBox AI Intelligence — reads what the Python AI backend publishes under /devices/{id}/ai/*.
- * Every number shown comes from those nodes; nothing is generated in the app. Missing node = "chưa có dữ liệu".
+ * The default source is the training device's bundled snapshot. Live sources read Firebase.
  * Listeners are attached only while an AI screen is mounted (ref-counted) to keep Firebase traffic low.
  */
 
@@ -19,6 +21,7 @@ export interface HorizonMetric { n: number; mae: number | null; rmse: number | n
 
 export interface AiForecast {
   madeAt: number;
+  originAt?: number;
   status: 'ok' | 'low' | 'unavailable';
   reasons?: string[];
   modelVersion: number | null;
@@ -50,7 +53,8 @@ export interface AiModel {
   live24h?: Record<string, HorizonMetric>;
   previous?: { version: number; validationMeanMae: number | null } | null;
   evaluations?: Record<string, number>;
-  lastEvaluation?: { at: number; decision: string; reason: string; holdoutMinutes: number | null } | null;
+  lastEvaluation?: { at: number; decision: string; reason: string; holdoutMinutes: number | null;
+    candidate?: number | null; meanMae?: number | null; baselineMae?: number | null } | null;
   dailyLiveMae?: { day: number; n: number; mae: number; model: number }[];
 }
 
@@ -131,30 +135,38 @@ export interface AiState {
   vts: { sensor: VirtualSensor | null; learning: ThermalLearning | null; diag: Diagnostics | null; history: VtsHistory | null;
     profile: ObjectProfile | null; ack: CommandAck | null };
   error: string | null;
+  recording: { deviceId: string; lastSampleAt: number } | null;
   /** chỉ có ở thiết bị demo: devices/coolbox-demo/demo (backend `python -m coolbox_ai demo`) */
-  demo: { simulated: boolean; label: string; note: string; updatedAt: number | null } | null;
+  demo: { simulated: boolean; archived?: boolean; label: string; note: string; updatedAt: number | null } | null;
 }
 
 /** Thiết bị DEMO MÔ PHỎNG: dữ liệu do backend sinh từ tủ giả lập, KHÔNG phải số đo thật. App không gửi lệnh nào tới nó. */
 export const DEMO_DEVICE_ID = 'coolbox-demo';
-const DEMO_BLOCKED = 'Đang xem DEMO MÔ PHỎNG: app không gửi lệnh nào. Chuyển về "Tủ thật" để điều khiển tủ.';
+const READ_ONLY = 'Chuyển sang “Tủ thật” để điều khiển thiết bị.';
 
 const initial: AiState = {
   connected: false, model: null, data: null, forecast: null, history: [], alerts: { active: [], recent: [] },
   control: null, device: { controlMode: null, aiApplied: false, display: null, target: null, lastUpdate: null },
   habits: null, habitEnabled: null,
-  vts: { sensor: null, learning: null, diag: null, history: null, profile: null, ack: null }, error: null, demo: null,
+  vts: { sensor: null, learning: null, diag: null, history: null, profile: null, ack: null }, error: null, demo: null, recording: null,
 };
 
 const asArray = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : v && typeof v === 'object' ? (Object.values(v) as T[]) : []);
 
+export const homeModel: HomeModel | null = recordedSession.homeModel;
+export const pretrainedAi = { ...initial, ...recordedSession, habitEnabled: false } as AiState;
+
 class AiStore {
-  private state: AiState = initial;
+  private state: AiState;
   private listeners = new Set<() => void>();
   private unsubs: (() => void)[] = [];
   private users = 0;
 
-  constructor(private deviceId: string, readonly isDemo = false) {}
+  constructor(private deviceId: string, private readonly source: AiSource) {
+    this.state = source === 'pretrained' ? pretrainedAi : initial;
+  }
+
+  get readOnly() { return this.source !== 'device'; }
 
   getState = () => this.state;
 
@@ -179,6 +191,7 @@ class AiStore {
 
   /** ref-counted: first user attaches listeners, last user detaches them */
   acquire() {
+    if (this.source === 'pretrained') return;
     if (this.users++ > 0) return;
     this.watch('ai/model', (v) => ({ model: (v as AiModel) ?? null }));
     this.watch('ai/data_status', (v) => ({ data: (v as AiDataStatus) ?? null }));
@@ -194,7 +207,7 @@ class AiStore {
       return { habits: h ? { ...h, habits: asArray<AiHabit>(h.habits) } : null };
     });
     this.watch('ai_settings', (v) => ({ habitEnabled: (v as { habitEnabled?: unknown } | null)?.habitEnabled === true }));
-    if (this.isDemo) {
+    if (this.source === 'liveDemo') {
       this.watch('demo', (v) => {
         const d = v as { simulated?: unknown; label?: unknown; note?: unknown; updatedAt?: unknown } | null;
         return { demo: d ? { simulated: d.simulated === true, label: String(d.label ?? 'MÔ PHỎNG'), note: String(d.note ?? ''),
@@ -224,6 +237,7 @@ class AiStore {
   }
 
   release() {
+    if (this.source === 'pretrained') return;
     if (--this.users > 0) return;
     this.users = 0;
     this.unsubs.forEach((u) => u());
@@ -235,7 +249,7 @@ class AiStore {
    * model-quality conditions as met; the firmware still falls back to its own controller if recommendations stop.
    */
   async setControlMode(mode: ControlMode): Promise<void> {
-    if (this.isDemo) throw new Error(DEMO_BLOCKED);
+    if (this.readOnly) throw new Error(READ_ONLY);
     if (mode === 'ai' && !this.state.control?.eligibility?.eligible) {
       throw new Error('AI Adaptive chưa đủ điều kiện an toàn / chất lượng mô hình');
     }
@@ -250,46 +264,48 @@ class AiStore {
    * (qua /commands, giống app). Tắt = AI vẫn học và hiển thị lịch nhưng không đổi gì.
    */
   async setHabitEnabled(enabled: boolean): Promise<void> {
-    if (this.isDemo) throw new Error(DEMO_BLOCKED);
+    if (this.readOnly) throw new Error(READ_ONLY);
     await update(ref(database, `devices/${this.deviceId}/ai_settings`), { habitEnabled: enabled, updatedAt: Date.now() });
   }
 
   /** Khai báo / kết thúc vật phẩm cho cảm biến nhiệt ảo. Trả về id lệnh để đối chiếu commands_ack. */
   sendObject(cmd: ObjectCommand): Promise<string> {
-    if (this.isDemo) return Promise.reject(new Error(DEMO_BLOCKED));
+    if (this.readOnly) return Promise.reject(new Error(READ_ONLY));
     return writeCommand(this.deviceId, { object: cmd });
   }
 }
 
-const realAiStore = new AiStore('coolbox-001');
-const demoAiStore = new AiStore(DEMO_DEVICE_ID, true);
-
-// Nguồn dữ liệu của màn AI: tủ thật (mặc định) hoặc demo mô phỏng. Không lưu: mỗi lần mở màn AI đều về tủ thật.
-let demoMode = false;
-const demoListeners = new Set<() => void>();
-const subscribeDemo = (l: () => void) => {
-  demoListeners.add(l);
-  return () => demoListeners.delete(l);
+export type AiSource = 'pretrained' | 'device' | 'liveDemo';
+const stores: Record<AiSource, AiStore> = {
+  pretrained: new AiStore(recordedSession.recording.deviceId, 'pretrained'),
+  device: new AiStore('coolbox-001', 'device'),
+  liveDemo: new AiStore(DEMO_DEVICE_ID, 'liveDemo'),
+};
+let selectedSource: AiSource = 'pretrained';
+const sourceListeners = new Set<() => void>();
+const subscribeSource = (l: () => void) => {
+  sourceListeners.add(l);
+  return () => sourceListeners.delete(l);
 };
 
-export function setAiDemoMode(on: boolean): void {
-  if (demoMode === on) return;
-  demoMode = on;
-  demoListeners.forEach((l) => l());
+export function setAiSource(source: AiSource): void {
+  if (selectedSource === source) return;
+  selectedSource = source;
+  sourceListeners.forEach((l) => l());
 }
 
-export function useAiDemoMode(): boolean {
-  return useSyncExternalStore(subscribeDemo, () => demoMode, () => demoMode);
+export function useAiSource(): AiSource {
+  return useSyncExternalStore(subscribeSource, () => selectedSource, () => selectedSource);
 }
 
 /** Store đang hiển thị — mọi lệnh từ màn AI đi qua đây (store demo từ chối gửi lệnh). */
 export function activeAiStore(): AiStore {
-  return demoMode ? demoAiStore : realAiStore;
+  return stores[selectedSource];
 }
 
 /** Subscribe a screen to the AI nodes (of the selected source) while it is mounted. */
 export function useAi<T>(selector: (s: AiState) => T): T {
-  const store = useAiDemoMode() ? demoAiStore : realAiStore;
+  const store = stores[useAiSource()];
   useEffect(() => {
     store.acquire();
     return () => store.release();
